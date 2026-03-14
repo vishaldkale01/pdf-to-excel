@@ -2,6 +2,7 @@ const pdf = require('pdf-poppler');
 const Tesseract = require('tesseract.js');
 const path = require('path');
 const fs = require('fs');
+const { execSync } = require('child_process');
 
 /**
  * Node.js implementation of the Marathi FIR PDF Parser.
@@ -39,18 +40,19 @@ function stripPageBreaks(text) {
  */
 function chunkSections(rawText) {
     const ANCHORS = [
-        ['1',  /District|\u091c\u093f\u0932\u094d\u0939\u093e|FIR\s*No/i],
-        ['2',  /Acts|Sections|\u0905\u0927\u093f\u0928\u093f\u092f\u092e|\u0915\u0932\u092e/i],
-        ['3',  /Occurrence|\u0917\u0941\u0928\u094d\u0939\u094d\u092f\u093e\u091a\u0940\s*\u092e\u093e\u0939\u093f\u0924\u0940/i],
-        ['4',  /Type\s*of\s*Information|\u092e\u093e\u0939\u093f\u0924\u0940\u091a\u093e\s*\u092a\u094d\u0930\u0915\u093e\u0930/i],
-        ['5',  /Place\s*of\s*Occurrence|\u0918\u091f\u0928\u093e\u0938\u094d\u0925\u0933/i],
-        ['6',  /Complainant|Informant|\u0924\u0915\u094d\u0930\u093e\u0930\u0926\u093e\u0930/i],
-        ['7',  /Details\s*of\s*known|suspected.*?accused|\u0906\u0930\u094b\u092a\u0940\u0902\u091a\u0947\s*\u0938\u0902\u092a\u0942\u0930\u094d\u0923\s*\u0924\u092a\u0936\u0940\u0932/i],
-        ['8',  /Reasons\s*for\s*delay|\u0935\u093f\u0932\u0902\u092c\u093e\u091a\u0940\s*\u0915\u093e\u0930\u0923\u0947/i],
-        ['9',  /Particulars\s*of\s*properties|\u092e\u093e\u0932\u092e\u0924\u094d\u0924\u0947\u091a\u093e\s*\u0924\u092a\u0936\u0940\u0932/i],
-        ['10', /Total\s*value|\u092e\u093e\u0932\u092e\u0924\u094d\u0924\u0947\u091a\u0947\s*\u090f\u0915\u0942\u0923\s*\u092e\u0941\u0932\u094d\u092f/i],
-        ['11', /Directed|I\.O\.|\u0924\u092a\u093e\u0938\s*\u0905\u0927\u093f\u0915\u093e\u0930\u094d\u092f\u093e\u091a\u0947\s*\u0928\u093e\u0935/i],
-        ['12', /Information\s*contents|First\s*Information\s*contents|\u0939\u0915\u093f[\u0915\u0917]\u0924/i],
+        ['1',  /(?:District|जिल्हा|FIR\s*No|FIRST INFORMATION)/i],
+        ['2',  /(?:Acts|Sections|अधिनियम|कलम)/i],
+        ['3',  /(?:Occurrence|गुन्ह्याची\s*माहिती|ग ु न्éया)/i],
+        ['4',  /(?:Type\s*o[fए]\s*In[fए]ormation|माहितीचा\s*प्रकार|मादह ि)/i],
+        ['5',  /(?:Place\s*o[fए]\s*Occurrence|घटनास्थळ)/i],
+        ['6',  /(?:Complainant|Informant|तक्रारदार|Đaš)/i],
+        ['7',  /(?:Details\s*o[fए]\s*known|suspected.*?accused|आरोपी)/i],
+        ['8',  /(?:Reasons|विलंबाची\s*कारणे)/i],
+        ['9',  /(?:Particulars\s*o[fए]\s*properties|मालमत्तेचा\s*तपशील)/i],
+        ['10', /(?:Total\s*value|एकूण\s*मूल्य)/i],
+        ['11', /(?:Rank|हवालिार|Directed|तपास\s*अधिकार)/i],
+        ['12', /(?:Information\s*contents|हकिकत)/i],
+        ['13', /(?:Action\s*taken|कारवाई)/i],
     ];
 
     let foundOffsets = [];
@@ -66,7 +68,10 @@ function chunkSections(rawText) {
             digitPat = `(?:${secNum}|${mDigit})`;
         }
 
-        const fullPat = new RegExp(`(?:^|\\n)[ \\t]*(?:${digitPat}[^\\n]{0,100}?)?(?=${anchor.source})`, 'mi');
+        // Make Section 1 anchor very permissive (might not be at start of line)
+        const boundary = (secNum === '1') ? '' : '(?:^|\\n)[ \\t]*';
+        const fullPat = new RegExp(`${boundary}(?:${digitPat}[^\\n]{0,100}?)?(?=${anchor.source})`, 'mi');
+        
         const match = fullPat.exec(rawText);
         if (match) {
             foundOffsets.push({ secNum, start: match.index });
@@ -84,66 +89,75 @@ function chunkSections(rawText) {
     return sections;
 }
 
-function cleanName(raw){
+function cleanName(raw) {
+    if (!raw) return '';
 
-    const lines = raw
+    // 1. Remove English field labels and standard prefixes
+    let cleaned = raw
+        .replace(/\d+\.?\s*Name\s*\(नाव\):/gi, '')
+        .replace(/\(a\)\s*Name\s*\(नाव\):/gi, '')
+        .replace(/Name\s*\(नाव\):/gi, '')
+        .replace(/Complainant\s*\/\s*Informant/i, '')
+        .replace(/\(नाव\):/g, '');
+
+    // 2. Merge fragmented Marathi characters (separated by single spaces)
+    const marathiRange = '[\u0900-\u097F]';
+    const marathiMark = '[\u093E-\u094D\u0900-\u0903\u093C]';
+
+    // Heuristic for fragmented Marathi: join if 1 space
+    for (let i = 0; i < 3; i++) {
+        // Always join marks to preceding char even with multiple spaces
+        cleaned = cleaned.replace(new RegExp(`(${marathiRange})\\s+(${marathiMark})`, 'g'), '$1$2');
+        // Join Marathi characters separated by exactly one space (intra-word fragmentation)
+        cleaned = cleaned.replace(new RegExp(`(${marathiRange})\\s(${marathiRange})`, 'g'), '$1$2');
+    }
+
+    const lines = cleaned
         .split('\n')
         .map(l => l.trim())
         .filter(Boolean);
 
     const parts = [];
 
-    for(let i = 0; i < lines.length; i++){
-
+    for (let i = 0; i < lines.length; i++) {
         let line = lines[i];
 
-        // remove row numbers
-        line = line.replace(/^[0-9\u0966-\u096F]+[\.\)]?\s*/, '');
+        // Skip headers that might be in the block
+        if (/(?:Details|particulars|S\.\s*No|Name\s*\(नाव\)|Alias|Relative|Address|Present)/i.test(line)) continue;
+
+        // remove row numbers at start of line
+        line = line.replace(/^[0-9\u0966-\u096F]{1,3}[\.\)\s]+/, '');
 
         // remove alias
-        line = line.replace(/(उर्फ|alias).*$/i,'');
+        line = line.replace(/(उर्फ|alias).*$/i, '');
 
-        // remove OCR junk
-        line = line.replace(/\(cid:\d+\)/g,'');
+        // remove OCR/Encoding junk
+        line = line.replace(/\(cid:\d+\)/g, '');
+        line = line.replace(/[`']/g, '');
 
-        line = line.split('(')[0];
-        line = line.split(',')[0];
+        // Remove (a), (b) etc
+        line = line.replace(/^\([a-z]\)\s*/i, '');
 
         line = line.trim();
+        if (!line) continue;
 
-        if(!line) continue;
-
-        // if line contains Town/Village, extract name before it
-        if(/Town\/Village|Town|Village/i.test(line)){
-
-            const namePart = line.split(/\d+\.\s*Town/i)[0].trim();
-
-            if(namePart && /[\u0900-\u097F]/.test(namePart)){
-                parts.push(namePart);
-            }
-
-            // look at next line for surname
-            if(lines[i+1]){
-
-                const surname = lines[i+1]
-                    .split('.')[0]
-                    .trim()
-                    .split(' ')[0];
-
-                if(/[\u0900-\u097F]/.test(surname)){
-                    parts.push(surname);
-                }
-            }
-
+        // stop if we hit another field label
+        if (/(?:Father['s/]*|Husband['s/]*|Date of Birth|Nationality|Occupation|Address|UID|Phone|Mobile|नाव|वडिलांचे|पलिचे|जन्म|राष्ट्रीयत्व|व्यवसाय|पत्ता|Alias|Relative|Town|Village)/i.test(line)) {
+            const labelIdx = line.search(/(?:Father['s/]*|Husband['s/]*|Date of Birth|Nationality|Occupation|Address|UID|Phone|Mobile|नाव|वडिलांचे|पलिचे|जन्म|राष्ट्रीयत्व|व्यवसाय|पत्ता|Alias|Relative|Town|Village)/i);
+            if (labelIdx === 0) break;
+            const before = line.substring(0, labelIdx).trim();
+            if (before && /[\u0900-\u097F]/.test(before)) parts.push(before);
             break;
         }
 
-        if(/[\u0900-\u097F]/.test(line)){
+        if (/[\u0900-\u097F]/.test(line)) {
             parts.push(line.replace(/\.$/, ''));
+        } else if (parts.length > 0 && /^[A-Z\s\(\)]+$/.test(line)) {
+            parts.push(line);
         }
     }
 
-    return parts.join(' ').replace(/\s+/g,' ').trim();
+    return parts.join(' ').replace(/\s+/g, ' ').trim();
 }
 
 
@@ -157,20 +171,49 @@ function isValid(name){
 }
 
 
-function extractNamesFromSection7(sec7){
-
+function extractNamesFromSection7(sec7) {
+    if (!sec7) return [];
+    
+    // Normalize: remove section header
+    let text = sec7.replace(/7\.\s*Details\s*of\s*known[\s\S]{0,300}?Relative's\s*Name[\s\S]{0,100}?\n/is, '');
+    
     const names = [];
-
-    // split accused rows
-    const blocks = sec7.split(/\n\s*[0-9\u0966-\u096F]{1,2}\s*[\.\)]?\s+/);
-
-    for(let block of blocks){
-
-        const name = cleanName(block);
-
-        if(isValid(name)){
-            names.push(name);
+    const lines = text.split('\n').map(l => l.trim());
+    
+    let currentBlock = [];
+    
+    for (const line of lines) {
+        // Detect start of a new row.
+        const rowStartMatch = /^[0-9\u0966-\u096F]{1,2}[\.\)\s]/.exec(line);
+        
+        if (rowStartMatch && !/^\d{2}\/\d{2}\/\d{4}/.test(line) && !/S\.\s*No|नाव|Alias|Relative/i.test(line)) { 
+            if (currentBlock.length > 0) {
+                const name = cleanName(currentBlock.join('\n'));
+                if (isValid(name)) names.push(name);
+            }
+            currentBlock = [line];
+        } else if (currentBlock.length > 0) {
+            // Stop if we hit sub-fields
+            if (/(?:Town\/Village|श र \/ गाव|Alias|Relative|Address|गाव)/i.test(line)) {
+                const labelIdx = line.search(/(?:Town\/Village|श र \/ गाव|Alias|Relative|Address|गाव)/i);
+                if (labelIdx > 0) {
+                    let pre = line.substring(0, labelIdx).trim();
+                    // Remove leading junk like "1. " from the subfield line if it was accidentally captured
+                    pre = pre.replace(/^[0-9\u0966-\u096F]{0,2}[\.\)\s]+$/, '');
+                    if (pre) currentBlock.push(pre);
+                }
+                const name = cleanName(currentBlock.join('\n'));
+                if (isValid(name)) names.push(name);
+                currentBlock = [];
+            } else {
+                currentBlock.push(line);
+            }
         }
+    }
+    
+    if (currentBlock.length > 0) {
+        const name = cleanName(currentBlock.join('\n'));
+        if (isValid(name)) names.push(name);
     }
 
     return [...new Set(names)];
@@ -217,7 +260,17 @@ function extractAccusedNames(sec7, sec12){
 function extractSections(sec2, sec12 = '') {
     if (!sec2 || sec2.length < 5) return 'N/A';
     
-    const lines = sec2.split('\n').map(l => l.trim()).filter(l => l.length > 0);
+    // Merge fragmented Marathi in section 2
+    const marathiRange = '[\u0900-\u097F]';
+    const marathiMark = '[\u093E-\u094D\u0900-\u0903\u093C]';
+    let text = sec2;
+    for (let i = 0; i < 3; i++) {
+        text = text.replace(new RegExp(`(${marathiRange})\\s+(${marathiMark})`, 'g'), '$1$2');
+        // Allow merging with up to 2 spaces for sections as they are often more sparse
+        text = text.replace(new RegExp(`(${marathiRange})\\s{1,2}(${marathiRange})`, 'g'), '$1$2');
+    }
+
+    const lines = text.split('\n').map(l => l.trim()).filter(l => l.length > 0);
     const results = [];
     let currentAct = "";
     let currentSections = [];
@@ -271,17 +324,25 @@ function extractDistrict(sec1, fullText = '') {
     const textToSearch = (sec1 + ' ' + fullText).substring(0, 1500);
     const m = /(?:District|जिल्हा)[^:\n]*[:\-]\s*([\u0900-\u097F\sA-Za-z]+)/i.exec(textToSearch);
     if (m) {
-        const val = m[1].trim().split(/[\s,]+/)[0];
-        if (val.length > 2) return val;
+        let val = m[1].trim();
+        // Remove trailing English labels that might be attached
+        val = val.replace(/(?:Year|वष|पोलीस|Police|ठाणे).*$/i, '').trim();
+        const parts = val.split(/[\s,]+/);
+        if (parts[0].length > 2) return parts[0];
     }
     return 'Unknown';
 }
 
-function extractPoliceStation(sec1) {
-    const m = /(?:P\.S\.|Police\s*Station|ठाणे)[^:\n]*[:\-]\s*([\u0900-\u097F\sA-Za-z]+)/i.exec(sec1);
+function extractPoliceStation(sec1, fullText = '') {
+    const textToSearch = (sec1 + ' ' + fullText).substring(0, 2000);
+    const m = /(?:P\.S\.|Police\s*Station|ठाणे)[^:\n]*[:\-]\s*([\u0900-\u097F\sA-Za-z]+)/i.exec(textToSearch);
     if (m) {
-        const val = m[1].trim().split(/[\s,]+/)[0];
-        if (val.length > 2) return val;
+        let val = m[1].trim();
+        val = val.replace(/(?:Year|वष|पोलीस|Police|ठाणे).*$/i, '').trim();
+        const parts = val.split(/[\s,]+/);
+        if (parts[0].length > 2) return parts[0];
+        // If first part too short, maybe it's the next word
+        if (parts.length > 1 && parts[1].length > 2) return parts[1];
     }
     return 'Unknown';
 }
@@ -306,6 +367,20 @@ function extractDate(sec1, sec3) {
         for (const p of patterns) {
             const m = p.exec(text);
             if (m) return m[0];
+        }
+    }
+    return '';
+}
+
+function extractDistanceFromPs(sec5, rawFallback = '') {
+    for (const text of [sec5, rawFallback]) {
+        if (!text) continue;
+        const m = /(?:Direction and distance|\u0926\u093f\u0936\u093e\s*\u0906\u0923\u093f\s*\u0905\u0902\u0924\u0930)[^\n:]*[:\-]?\s*([^\n\(]+)/i.exec(text);
+        if (m) {
+            let val = m[1].trim();
+            val = val.replace(/^.*?अंतर\):\s*/i, '');
+            val = val.split(/Beat|\u092c\u0940\u091f|\s\(b\)/i)[0].trim();
+            if (val && val.toLowerCase() !== 'from 1.8.') return val;
         }
     }
     return '';
@@ -337,23 +412,54 @@ function extractLocation(sec5, fallbackText = '') {
 
 function extractComplainantName(sec6) {
     if (!sec6) return 'Unknown';
-    const lines = sec6.split('\n').map(l => l.trim()).filter(l => l.length > 2);
     
-    // Look for "(a) Name" or "(a) नाव" or "(०) Name" etc.
+    // Improved multi-line extraction for Complainant Name
+    const lines = sec6.split('\n').map(l => l.trim()).filter(l => l.length > 0);
+    
+    let nameLines = [];
+    let capturing = false;
+    
     for (let i = 0; i < lines.length; i++) {
-        if (/\([a-z0-9\u0966-\u096F]\)?\s*(?:Name|\u0928\u093e\u0935)/i.test(lines[i])) {
-            const m = /[:\-]\s*(.*)$/.exec(lines[i]);
-            if (m && m[1].trim().length > 5) return m[1].trim();
-            // Check next line for all-caps or Marathi name
-            if (i + 1 < lines.length && lines[i+1].length > 5) return lines[i+1];
+        const line = lines[i];
+        
+        // Search for the Name field start
+        if (/(?:Name|\u0928\u093e\u0935)\s*[\(\u0928\u093e\u0935\)]*[:\-]/i.test(line)) {
+            capturing = true;
+            nameLines.push(line);
+            continue;
+        }
+        
+        if (capturing) {
+            // Stop if we hit the next field (Father's/Husband's name etc)
+            if (/(?:Father's|Husband's|नाव|वडिलांचे|पलिचे|Date of Birth|जन्म)/i.test(line)) {
+                break;
+            }
+            nameLines.push(line);
         }
     }
+    
+    if (nameLines.length > 0) {
+        const result = cleanName(nameLines.join('\n'));
+        if (result && result.length > 3) return result;
+    }
 
-    // Direct search for all-caps name pattern
+    // Direct search for all-caps English name pattern as total fallback
     const capsMatch = /[A-Z]{3,}\s[A-Z]{3,}(?:\s[A-Z]{3,})?/.exec(sec6);
     if (capsMatch) return capsMatch[0];
 
     return 'Unknown';
+}
+
+function extractComplainantMobile(sec6, rawFallback = '') {
+    for (const text of [sec6, rawFallback]) {
+        if (!text) continue;
+        const m = /(?:Mobile|\u092e\u094b\u092c?\u093e[\u0908\u0907]\u0932)\s*(?:No|\u0915\u094d\u0930\.?)?\s*[^:\d]*[:\-]?\s*([\+\d\-\s]{10,15})/i.exec(text);
+        if (m) {
+            let val = m[1].trim().split('\n')[0].trim();
+            if (val.replace(/[\-\s]/g, '').length >= 10) return val;
+        }
+    }
+    return '';
 }
 
 function extractCattleAndVehicle(sec9, sec12 = '') {
@@ -480,88 +586,359 @@ function extractIoName(sec11, fallbackText = '') {
     return 'Unknown';
 }
 
-async function parseFirNode(pdfPath) {
-    const tmpDir = path.join(__dirname, '../temp_ocr_' + Date.now());
-    if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
-
-    try {
-        console.error(`[Node Parser] Converting PDF to images: ${path.basename(pdfPath)}`);
+function extractIoDetails(sec13, fallbackText = '') {
+    let name = '', rank = '', number = '';
+    for (const text of [sec13, fallbackText]) {
+        if (!text) continue;
+        const textForIo = text.split(/Signature of Officer|\u0920\u093e\u0923\u0947 \u092a\u094d\u0930\u092d\u093e\u0930\u0940/i)[0];
         
-        const opts = {
-            format: 'jpeg',
-            out_dir: tmpDir,
-            out_prefix: path.basename(pdfPath, path.extname(pdfPath)),
-            page: null
-        };
-
-        const oldPath = process.env.PATH;
-        process.env.PATH = POPPLER_BIN_PATH + path.delimiter + process.env.PATH;
-        await pdf.convert(pdfPath, opts);
-        process.env.PATH = oldPath;
-
-        const files = fs.readdirSync(tmpDir).filter(f => f.endsWith('.jpg')).sort();
-        const worker = await Tesseract.createWorker(['mar', 'eng']);
-        
-        let combinedText = '';
-        for (let i = 0; i < files.length; i++) {
-            const imgPath = path.join(tmpDir, files[i]);
-            console.error(`[Node Parser] OCR Page ${i + 1}/${files.length}...`);
-            const { data: { text } } = await worker.recognize(imgPath);
-            combinedText += text + '\n';
+        if (!rank) {
+            const mRank = /(?:Rank|\u0939\u0941\u0926\u094d\u0926\u093e|\u0939\u0943\u0926\u094d\u200c\u0926\u093e)[^\n:]*:\s*([^\n]+)/i.exec(textForIo);
+            if (mRank) {
+                let rVal = mRank[1].trim();
+                rVal = rVal.replace(/^\):?\s*/, '');
+                rank = rVal.split('\n')[0].split(/No\.?|\u0915\u094d\u0930\.?/i)[0].trim();
+            }
         }
-
-        await worker.terminate();
-
-        const sec = chunkSections(stripPageBreaks(combinedText));
         
-        const s1 = sec['1'] || combinedText;
-        const s2 = sec['2'] || '';
-        const s3 = sec['3'] || '';
-        const s5 = sec['5'] || '';
-        const s6 = sec['6'] || '';
-        const s7 = sec['7'] || '';
-        const s9 = sec['9'] || '';
-        const s10 = sec['10'] || '';
-        const s11 = sec['11'] || '';
-        const s12 = sec['12'] || '';
+        if (!number) {
+            if (/POBN/i.test(textForIo)) {
+                // Tesseract JS sometimes reads 6 as G and 5 as S in POBN62915 => POBNG291S
+                const mPobn = /(POBN[A-Z0-9]+)/i.exec(textForIo);
+                if (mPobn) number = mPobn[1].toUpperCase();
+            } else {
+                const mNo = /(?:No\.|क्र\.)[^\nA-Z0-9]*([A-Z0-9\u0966-\u096F]{4,})/i.exec(textForIo);
+                if (mNo) number = mNo[1].trim();
+            }
+        }
+        
+        if (!name) {
+            const lines = textForIo.split('\n');
+            for (let i = 0; i < lines.length; i++) {
+                const l = lines[i];
+                if (/Directed|\u0924\u092a\u093e\u0938 \u0905\u0927\u093f\u0915\u093e-\u092f\u093e\u091a\u0947/i.test(l)) {
+                    if (i + 1 < lines.length && lines[i+1].trim()) {
+                        name = lines[i+1].trim();
+                    } else {
+                        let noRank = l.replace(/Rank.*?$/i, '').replace(/Directed/i, '').replace(/\(Name of 1\.0\.\)/i, '').replace(/\(\u0924\u092a\u093e\u0938 \u0905\u0927\u093f\u0915\u093e-\u092f\u093e\u091a\u0947 \u0928\u093e\u0935\):/i, '');
+                        if (/[A-Za-z\u0900-\u097F\s]{5,}/.test(noRank)) {
+                            name = noRank.trim();
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        
+        if (name || rank || number) break;
+    }
+    return { io_name: name, io_rank: rank, io_no: number };
+}
 
-        // Pass combinedText as the fallback to guarantee we search the entire document
-        // This solves the issue where page breaks cause text to land in unexpected sections
-        const { cattleDesc, vehicleDesc } = extractCattleAndVehicle(s9, combinedText);
-        const legalSections = extractSections(s2, combinedText);
+function extractStationOfficerDetails(sec13, fallbackText = '') {
+    let name = '', rank = '', number = '';
+    for (const text of [sec13, fallbackText]) {
+        if (!text) continue;
+        
+        let block = '';
+        const mBlock1 = /Signature of Officer in charge(.*)/is.exec(text);
+        if (mBlock1) block = mBlock1[1];
+        else {
+            const mBlock2 = /\u0920\u093e\u0923\u0947 \u092a\u094d\u0930\u092d\u093e\u0930\u0940(.*)/is.exec(text);
+            if (mBlock2) block = mBlock2[1];
+        }
+        
+        if (block) {
+            const mName = /(?:Name|\u0928\u093e\u0935)[^\n:]*:\s*([^\n]+)/i.exec(block);
+            const nPart1 = mName ? mName[1].trim() : '';
+            
+            const lines = block.split('\n');
+            let nPart2 = '';
+            for (let i = 0; i < lines.length; i++) {
+                const l = lines[i];
+                if (/Name|\u0928\u093e\u0935/i.test(l)) {
+                    for (let j = 1; j < 4; j++) {
+                        if (i + j < lines.length) {
+                            const l2 = lines[i+j].trim();
+                            if (!l2) continue;
+                            const l2Cleaned = l2.replace(/of the complainant\s*\/\s*informant/i, '').trim();
+                            if (l2Cleaned && !/Rank|\u0939\u0941\u0926\u094d\u0926\u093e|No\.|\u0915\u094d\u0930\./i.test(l2Cleaned)) {
+                                nPart2 = l2Cleaned;
+                            }
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            
+            name = `${nPart1} ${nPart2}`.trim();
+            if (name) name = name.split(/Rank|\u0939\u0941\u0926\u094d\u0926\u093e|No|\u0915\u094d\u0930/i)[0].trim();
+            
+            const mRank = /(?:Rank|\u0939\u0941\u0926\u094d\u0926\u093e)[^\n:]*:\s*([^\n]+)/i.exec(block);
+            if (mRank) {
+                let rVal = mRank[1].trim();
+                rVal = rVal.split(/No|\u0915\u094d\u0930/i)[0].trim();
+                rank = rVal;
+            }
+            
+            const mNo = /(?:No|\u0915\u094d\u0930)\.?[\)\s:\-]*([A-Za-z0-9]+)/i.exec(block);
+            if (mNo) number = mNo[1].trim();
+            
+            if (name || rank || number) return { officer_name: name, officer_rank: rank, officer_no: number };
+        }
+    }
+    return { officer_name: name, officer_rank: rank, officer_no: number };
+}
 
-        // CLEANUP
-        files.forEach(f => fs.unlinkSync(path.join(tmpDir, f)));
-        fs.rmdirSync(tmpDir);
+/**
+ * Custom page render handler to prevent pdf.js from merging/normalizing text items.
+ * This preserves the raw character stream for the Legacy Font Decoder.
+ */
+async function renderPageRaw(pageData) {
+    const renderOptions = {
+        normalizeWhitespace: false,
+        disableCombineTextItems: true
+    };
 
-        return {
-            status: 'success',
-            data: [{
-                district: extractDistrict(s1, combinedText),
-                fir_no: extractFirNo(s1),
-                date: extractDate(s1, s3),
-                police_station: extractPoliceStation(s1),
-                location: extractLocation(s5, combinedText),
-                complainant: extractComplainantName(s6),
-                accused_name: extractAccusedNames(s7, combinedText),
-                property_value: extractPropertyValue(s10, combinedText),
-                io_name: extractIoName(s11, combinedText),
-                sections: legalSections,
-                cattle_desc: cattleDesc,
-                vehicle_desc: vehicleDesc,
-                pdf_source: path.basename(pdfPath)
-            }]
+    return pageData.getTextContent(renderOptions)
+        .then(function(textContent) {
+            let lastY, text = '';
+            for (let item of textContent.items) {
+                if (lastY == item.transform[5] || !lastY) {
+                    text += item.str;
+                } else {
+                    text += '\n' + item.str;
+                }
+                lastY = item.transform[5];
+            }
+            return text;
+        });
+}
+
+/**
+ * Direct text extraction using pdf-parse (based on pdf.js).
+ * Preserves legacy font characters better than pdftotext for selectable PDFs.
+ */
+async function extractTextDirectly(pdfPath) {
+    try {
+        const pdfParse = require('pdf-parse');
+        const dataBuffer = fs.readFileSync(pdfPath);
+        
+        console.error(`[Node Parser] Attempting raw text extraction for ${path.basename(pdfPath)}...`);
+        
+        const options = {
+            pagerender: renderPageRaw
         };
 
+        const data = await pdfParse(dataBuffer, options);
+        return data.text;
     } catch (error) {
-        console.error(`[Node Parser] Error: ${error.message}`);
-        try {
-            const files = fs.readdirSync(tmpDir);
-            files.forEach(f => fs.unlinkSync(path.join(tmpDir, f)));
-            fs.rmdirSync(tmpDir);
-        } catch (e) {}
-        return { status: 'error', message: error.message };
+        console.error(`[Node Parser] Extraction failed: ${error.message}`);
+        return null;
     }
+}
+
+/**
+ * Heuristic to check if the extracted text is "valid" FIR content.
+ */
+function isValidExtraction(text) {
+    if (!text || text.length < 500) return false;
+    
+    // Check for both English and decoded Marathi indicators
+    const indicators = [
+        'FIRST INFORMATION REPORT',
+        'N.C.R.B',
+        'District',
+        'नाव',
+        'पोलीस'
+    ];
+    
+    const matchCount = indicators.filter(kw => text.includes(kw)).length;
+    return matchCount >= 2;
+}
+
+/**
+ * Heuristic to detect if the extracted Marathi text is high quality.
+ */
+function isQualityExtraction(data) {
+    if (!data || !data.complainant) return false;
+    
+    const name = data.complainant;
+    const consonants = name.match(/[\u0915-\u0939\u0958-\u095F]/g) || [];
+    const marks = name.match(/[\u093E-\u094D\u0900-\u0903\u093C]/g) || [];
+    
+    if (marks.length > 0 && consonants.length === 0) return false;
+    
+    // Check for "floating matra placeholders" like ". ि."
+    if (/\.\s*[\u093E-\u094D]\./.test(name)) return false;
+
+    return true;
+}
+
+/**
+ * Decodes legacy Marathi font characters and fixes visual reordering issues.
+ */
+function decodeLegacyMarathi(text) {
+    if (!text) return text;
+
+    // Direct character mappings discovered from PDF inspection
+    const directMap = {
+        '\u0124': 'प्र', // Ĥ
+        '\u022a': 'ो',   // Ȫ
+        '\u00a1': 'ह',   // ¡
+        '\u009a': 'र',   // š
+        '\u0094': 'प',   // ”
+        '\u0096': 'ब',   // –
+        '\u01d3': 'न',   // Ǔ
+        '\u0080': 'क',   // €
+        '\u009c': 'ळ',   // œ
+        '\u00d7': 'त्य', // ×
+        '\u01d5': 'ु',   // Ǖ
+        '\u01d9': 'ू',   // Ǚ
+        '\u00d6': 'ण्य', // Ö
+        '\u00e3': 'ल्या', // ã
+        '\u0228': 'ॉर',  // Ȩ
+        '\u0110': 'त',   // Đ
+        '\u00e8': 'स्थ', // è
+        '\u0249': 'ो',   // ɉ
+        '\u0092': 'ि',   // ’ 
+        '\u036a': 'ि',   // ͪ
+        '\u0367': 'ि',   // ͧ
+        '\u01d4': 'ि',   // ǔ
+        // New problematic PDF mappings
+        '\u0066': 'ए',   // f 
+        '\u005c': 'अ',   // \
+        '\u012e': 'श्र', // Į
+        '\u0232': 'ं',   // Ȳ
+        '\u029c': 'धा',  // ʜ
+        '\u0236': 'े',   // ȶ
+        '\u026e': 'द्द', // ɮ
+        '\u00cd': 'च',   // Í
+        '\u00db': 'न्',  // Ü
+        '\u005b': 'र्',  // [
+        '\u01d7': 'ू',   // Ǘ
+        '\u0369': 'ि'    // ͩ
+    };
+
+    let decoded = text;
+
+    // Detect Font Type B (Problematic secondary font)
+    const isFontB = text.includes('\u012e') || text.includes('\u0232') || text.includes('\u029c');
+    
+    if (isFontB) {
+        decoded = decoded.split('\u093f').join('द');
+    }
+
+    // Use placeholders for marks that need reordering to avoid collision with mapped 'द'
+    const REORDER_PLACEHOLDER = '###MARK###';
+    
+    // Vowel variants that need swapping
+    const marksToReorder = ['\u036a', '\u01d4', '\u0369', '\u0367'];
+    if (!isFontB) marksToReorder.push('\u093f');
+
+    for (const mark of marksToReorder) {
+        decoded = decoded.split(mark).join(REORDER_PLACEHOLDER);
+    }
+
+    // Direct character mappings
+    for (const [garbled, unicode] of Object.entries(directMap)) {
+        if (garbled === '\u093f' || marksToReorder.includes(garbled)) continue;
+        decoded = decoded.split(garbled).join(unicode);
+    }
+
+    // Now reorder the placeholders
+    const reorderRegex = new RegExp(`(${REORDER_PLACEHOLDER})([\u0905-\u0939\u0958-\u095F])`, 'g');
+    decoded = decoded.replace(reorderRegex, '$2$1');
+
+    // Finally convert placeholders to the actual 'i' vowel
+    decoded = decoded.split(REORDER_PLACEHOLDER).join('\u093f');
+
+    decoded = decoded.replace(/धच/g, 'चि');
+    decoded = decoded.replace(/ििे/g, 'विवि');
+    decoded = decoded.replace(/तकर्/g, 'तक्र'); // Common correction for Đ mapping
+
+    return decoded;
+}
+
+async function parseFirNode(pdfPath) {
+    // 1. Try Faithful Text Extraction
+    let rawText = await extractTextDirectly(pdfPath);
+    
+    if (!rawText) {
+        return { status: 'error', message: 'Read error.', pdf_source: path.basename(pdfPath) };
+    }
+
+    // 2. Decode legacy font characters
+    const decodedText = decodeLegacyMarathi(rawText);
+    
+    if (isValidExtraction(decodedText)) {
+        console.error(`[Node Parser] Extraction & Decoding SUCCESS for ${path.basename(pdfPath)}.`);
+        return processExtractedText(decodedText, pdfPath);
+    }
+    
+    console.error(`[Node Parser] Extraction failed or invalid for ${path.basename(pdfPath)}. OCR is strictly disabled.`);
+    return { 
+        status: 'error', 
+        message: 'Direct extraction failed or invalid. PDF may be scanned (non-selectable) or heavily corrupted. OCR is disabled.',
+        pdf_source: path.basename(pdfPath)
+    };
+}
+
+/**
+ * Extracted common logic to process text (from OCR or direct) into FIR data object.
+ */
+function processExtractedText(combinedText, pdfPath) {
+    const sec = chunkSections(stripPageBreaks(combinedText));
+    
+    const s1 = sec['1'] || combinedText;
+    const s2 = sec['2'] || '';
+    const s3 = sec['3'] || '';
+    const s5 = sec['5'] || '';
+    const s6 = sec['6'] || '';
+    const s7 = sec['7'] || '';
+    const s9 = sec['9'] || '';
+    const s10 = sec['10'] || '';
+    const s11 = sec['11'] || '';
+    const s12 = sec['12'] || '';
+    const s13 = sec['13'] || '';
+
+    // Pass combinedText as the fallback to guarantee we search the entire document
+    const { cattleDesc, vehicleDesc } = extractCattleAndVehicle(s9, combinedText);
+    const legalSections = extractSections(s2, combinedText);
+    
+    let ioNameExt = extractIoName(s11, combinedText);
+    const district = extractDistrict(s1, combinedText);
+    const ioDetails = extractIoDetails(s13, combinedText);
+    const officerDetails = extractStationOfficerDetails(s13, combinedText);
+
+    const ioName = ioDetails.io_name && ioDetails.io_name !== 'Unknown' ? ioDetails.io_name : ioNameExt;
+
+    return {
+        status: 'success',
+        data: [{
+            district: district,
+            fir_no: extractFirNo(s1),
+            date: extractDate(s1, s3),
+            police_station: extractPoliceStation(s1, combinedText),
+            distance_from_ps: extractDistanceFromPs(s5, combinedText),
+            location: extractLocation(s5, combinedText),
+            complainant: extractComplainantName(s6),
+            complainant_mobile: extractComplainantMobile(s6, combinedText),
+            accused_name: extractAccusedNames(s7, combinedText),
+            property_value: extractPropertyValue(s10, combinedText),
+            io_name: ioName,
+            io_rank: ioDetails.io_rank,
+            io_no: ioDetails.io_no,
+            officer_name: officerDetails.officer_name,
+            officer_rank: officerDetails.officer_rank,
+            officer_no: officerDetails.officer_no,
+            sections: legalSections,
+            cattle_desc: cattleDesc,
+            vehicle_desc: vehicleDesc,
+            pdf_source: path.basename(pdfPath)
+        }]
+    };
 }
 
 module.exports = {
