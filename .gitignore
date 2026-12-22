@@ -3,7 +3,9 @@ temp_ocr_*/
 *.xlsx
 *.traineddata
 poppler-*/
-logs/
+/logs/*
+!/logs/logger.js
+*.log
 *.txt
 *.js.map
 .env

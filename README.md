@@ -41,23 +41,7 @@ python -m pip install openpyxl pdfplumber pytesseract pdf2image
 cp .env.example .env
 ```
 
-### 2. Provide the local logger
-
-A fresh clone is missing `logs/logger.js` because [`.gitignore`](.gitignore) excludes the whole `logs/` directory. The server requires this module at startup. If you already have a logger, keep it. Otherwise, create the `logs` directory and save the following as `logs/logger.js` for local use.
-
-```js
-module.exports = {
-  info: console.info,
-  warn: console.warn,
-  error: console.error,
-  logProcessing: console.info,
-  logMasterMerge: console.info
-}
-```
-
-This minimal logger writes to the terminal. Its output can include filenames and record identifiers.
-
-### 3. Process your first FIR
+### 2. Process your first FIR
 
 ```sh
 npm start
@@ -77,7 +61,7 @@ For a batch, upload up to **10 files per request**, each up to **50 MiB**. Each 
 | Single File (One Sheet) | `single` | The same consolidated workbook with an `ALL FIR` tab |
 | Separate Files (One per District) | `file` | `<district>_Master.xlsx` and a separate `<name>_processed.xlsx` for each PDF |
 
-**Start with `sheet` mode.** Switching between `sheet` and `single` writes to different tabs in the same file. Existing rows stay on their original tabs. Use a separate output directory to try a different layout.
+Switching between `sheet` and `single` writes to different tabs in the same file. Existing rows stay on their original tabs. Use a separate output directory to try a different layout.
 
 The standard register has 17 columns. District determines where a row goes. It has no separate column.
 
@@ -94,8 +78,8 @@ Keep the workbook and source PDFs together so the relative links in **PDF सं
 
 - **OCR accuracy.** Compare names, sections, dates, vehicle numbers and amounts with the PDF. The parser can supply fallback values for missing fields, including a cattle description. Mobile number, station distance, shelter and officer-in-charge columns can be blank.
 - **Validation and duplicates.** The app checks the FIR number, station and date format. A row with warnings can still reach the master. Each destination sheet skips an existing FIR number + police station + full date/time match. Re-uploading a corrected PDF with the same key leaves the old row in place.
-- **One-sheet layout.** A new `single` workbook has 14 headers for 17 values. If the consolidated file already exists, the new `ALL FIR` tab can lack headers. Check the column positions above.
-- **District totals.** In `file` mode, the district master's `Summary` is created with the first record and stays unchanged on append. Its value formula uses column J. Calculate totals from column M of `ALL FIR` after checking the amounts.
+- **Existing workbooks.** The next `single` upload fills a blank header row or replaces the old 14 labels in `ALL FIR`. Custom labels are left alone. The next `file` upload refreshes the affected district's `Summary`, even for a duplicate. Back up existing workbooks before updating them.
+- **District totals.** The `Summary` tab shows the FIR count, stations, sum of property values in column M and dates of the first and last entries. Open the workbook in a spreadsheet application to calculate the formula.
 
 ## HTTP API
 
@@ -158,7 +142,7 @@ The [example configuration](.env.example) lists the available settings. Edit `.e
 | `OUTPUT_DIR` | `./output` | Persistent workbooks and PDF copies. Use a private directory outside the repository for real records. |
 | `CORES_TO_FREE` | `1` | OCR batch size is the logical CPU count minus this value, with a minimum of one. Increase it to reduce memory use. |
 | `PARSER_ENGINE` | `node` | The service currently selects Node.js unconditionally. Changing this setting has no effect. |
-| `LOG_DIR` | `./logs` | The console logger above ignores this setting. The module path stays `logs/logger.js`. |
+| `LOG_DIR` | `./logs` | Winston writes JSON events to `processing.log`, errors to `error.log` and merge events to `master_merge.log`. Keep this directory private. |
 
 ## How the code fits together
 
@@ -170,18 +154,20 @@ The [example configuration](.env.example) lists the available settings. Edit `.e
 
 ## Checks and troubleshooting
 
-Run these checks with the virtual environment active. The parser check reads `ref/33.pdf` and prints extracted fields, so keep the terminal output private.
+Run `npm test` with the virtual environment active to check [logging](tests/logger.test.js), [workbook layouts, header repairs and district summaries](tests/test_workbooks.py). These tests use temporary directories and synthetic data.
+
+For a separate OCR check, the parser script reads `ref/33.pdf` and prints extracted fields, so keep the terminal output private.
 
 ```sh
 python -c "import openpyxl, pdfplumber, pytesseract, pdf2image"
 node tests/testNodeParser.js
 ```
 
-For a merge check, point `OUTPUT_DIR` at an empty test directory, restart the server and upload the same redacted PDF twice in `sheet` mode. Verify that the district tab contains one data row for the matching key. The [test scripts](tests/) run individually. Some write workbooks into `output/`. `npm test` is a placeholder and exits with an error.
+For a merge check, point `OUTPUT_DIR` at an empty test directory, restart the server and upload the same redacted PDF twice in `sheet` mode. Verify that the district tab contains one data row for the matching key. The [test scripts](tests/) run individually. Some write workbooks into `output/`.
 
 | Symptom | What to check |
 | --- | --- |
-| `Cannot find module './logs/logger'` or `../logs/logger` | Follow [the logger setup](#2-provide-the-local-logger) and check the filename. |
+| `Cannot find module './logs/logger'` or `../logs/logger` | Check that [`logs/logger.js`](logs/logger.js) is present. Keep the module when clearing generated logs. |
 | `linux is NOT supported.` | Run the current app on Windows or macOS. The Node dependency checks the OS before conversion. |
 | OCR stalls on the first file | Check access to the language downloads and write permissions in the working directory. |
 | Conversion succeeds but the register is missing | Read `masterMergeStatus`, check the Python imports in the server shell, close the workbook in Excel and confirm the output directory is writable. |

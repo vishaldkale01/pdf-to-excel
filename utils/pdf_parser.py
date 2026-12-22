@@ -758,13 +758,84 @@ def parse_fir(pdf_path):
     return data
 
 
+FIR_HEADERS = (
+    'अ.क्र.', 'दिनांक', 'पोलीस स्टेशन', 'एफ.आय.आर.नं.',
+    'तक्रारदार', 'तक्रारदार मोबाईल क्र.', 'आरोपीचे नांव',
+    'पोलिस ठाण्या पासून दिशा', 'ठिकाण / वाहन प्रकार', 'गोवंश संख्या',
+    'गोशाळा', 'गाडी क्र. / वाहन', 'मुद्देमाल किंमत (रु.)',
+    'तपास अधिकारी हुद्दा व क्र.', 'ठाणे प्रभारी अधिकारी', 'कलम', 'PDF संदर्भ'
+)
+
+# Earlier single-sheet exports had 17 data cells but only 14 labels.
+LEGACY_HEADERS = (
+    'अ.क्र.', 'दिनांक', 'पोलीस स्टेशन', 'एफ.आय.आर.नं.', 'तक्रारदार', 'आरोपीचे नांव',
+    'ठिकाण / वाहन प्रकार', 'गोवंश संख्या', 'गोशाळा', 'गाडी क्र. / वाहन',
+    'मुद्देमाल किंमत (रु.)', 'तपास अधिकारी', 'कलम', 'PDF संदर्भ'
+)
+
+
+def ensure_fir_headers(ws):
+    """Initialize a blank header or repair the known legacy layout without touching data."""
+    current = tuple(cell.value for cell in ws[1])
+    if any(value is not None for value in current):
+        size = len(LEGACY_HEADERS)
+        if current[:size] != LEGACY_HEADERS or any(value is not None for value in current[size:]):
+            return
+
+    fill = PatternFill("solid", start_color="1F4E78")
+    font = Font(name="Arial", bold=True, size=11, color="FFFFFF")
+    edge = Side(border_style="thin", color="000000")
+    for col, label in enumerate(FIR_HEADERS, 1):
+        cell = ws.cell(row=1, column=col, value=label)
+        cell.font = font
+        cell.fill = fill
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = Border(left=edge, right=edge, top=edge, bottom=edge)
+    ws.row_dimensions[1].height = 40
+    ws.freeze_panes = "A2"
+
+
+def refresh_summary(wb):
+    """Rebuild the four summary values from the saved rows, including earlier uploads."""
+    data = wb["ALL FIR"]
+    summary = wb["Summary"] if "Summary" in wb.sheetnames else wb.create_sheet("Summary")
+    summary.column_dimensions['A'].width = 30
+    summary.column_dimensions['B'].width = 30
+    stations = {}
+    dates = []
+    count = 0
+    for row in data.iter_rows(min_row=2, max_col=13):
+        if row[0].value is None:
+            continue
+        count += 1
+        if row[2].value:
+            stations[str(row[2].value)] = None
+        if row[1].value:
+            dates.append(str(row[1].value))
+        # Excel SUM ignores numbers stored as text by the standalone Python parser.
+        amount = row[12]
+        if isinstance(amount.value, str):
+            number = amount.value.strip().replace(',', '')
+            if re.fullmatch(r'\d+(?:\.\d+)?', number):
+                amount.value = float(number) if '.' in number else int(number)
+
+    total = f"=SUM('ALL FIR'!M2:M{data.max_row})" if count else 0
+    values = [
+        ('एकूण FIR संख्या', count),
+        ('पोलीस स्टेशन', ', '.join(stations)),
+        ('एकूण मुद्देमाल किंमत (रु.)', total),
+        ('कालावधी', f"{dates[0]} ते {dates[-1]}" if dates else ''),
+    ]
+    for index, (label, value) in enumerate(values, 1):
+        summary.cell(index, 1, label).font = Font(name="Arial", bold=True, size=12)
+        summary.cell(index, 2).value = value
+
+
 def create_excel(records, output_file):
     wb  = Workbook()
     ws  = wb.active
     ws.title = "ALL FIR"
 
-    dark_blue = PatternFill("solid", start_color="1F4E78")
-    white_font = Font(name="Arial", bold=True, size=11, color="FFFFFF")
     df  = Font(name="Arial", size=10)
     ca  = Alignment(horizontal="center", vertical="center", wrap_text=True)
     la  = Alignment(horizontal="left",   vertical="center", wrap_text=True)
@@ -772,17 +843,8 @@ def create_excel(records, output_file):
     bdr = Border(left=t, right=t, top=t, bottom=t)
     link_font = Font(name="Arial", size=10, color="0563C1", underline="single")
 
-    headers = ['अ.क्र.','दिनांक','पोलीस स्टेशन','एफ.आय.आर.नं.',
-               'तक्रारदार', 'तक्रारदार मोबाईल क्र.', 'आरोपीचे नांव',
-               'पोलिस ठाण्या पासून दिशा', 'ठिकाण / वाहन प्रकार', 'गोवंश संख्या',
-               'गोशाळा','गाडी क्र. / वाहन','मुद्देमाल किंमत (रु.)',
-               'तपास अधिकारी हुद्दा व क्र.', 'ठाणे प्रभारी अधिकारी', 'कलम', 'PDF संदर्भ']
+    ensure_fir_headers(ws)
     widths  = [6, 14, 16, 14, 30, 20, 38, 30, 32, 32, 12, 28, 16, 40, 40, 42, 35]
-
-    for ci, h in enumerate(headers, 1):
-        c = ws.cell(row=1, column=ci, value=h)
-        c.font=white_font; c.fill=dark_blue; c.alignment=ca; c.border=bdr
-    ws.row_dimensions[1].height = 40
 
     for ri, r in enumerate(records, 2):
         # Format combined IO details
@@ -821,23 +883,7 @@ def create_excel(records, output_file):
 
     for i, w in enumerate(widths, 1):
         ws.column_dimensions[get_column_letter(i)].width = w
-    ws.freeze_panes = "A2"
-
-    # Summary
-    ws2 = wb.create_sheet("Summary")
-    ws2.column_dimensions['A'].width = 30
-    ws2.column_dimensions['B'].width = 30
-    bf = Font(name="Arial", bold=True, size=12)
-    n  = len(records)
-    for i, (lbl, val) in enumerate([
-        ('एकूण FIR संख्या',           n),
-        ('पोलीस स्टेशन',               records[0]['police_station'] if records else ''),
-        ('एकूण मुद्देमाल किंमत (रु.)', f"=SUM('ALL FIR'!J2:J{n+1})"),
-        ('कालावधी',                    f"{records[0]['date']} ते {records[-1]['date']}" if records else ''),
-    ], 1):
-        ws2.cell(row=i, column=1, value=lbl).font = bf
-        ws2.cell(row=i, column=2, value=val)
-
+    refresh_summary(wb)
     wb.save(output_file)
     # print(f"\n✅ Excel saved → {output_file}")  <-- This was breaking JSON parsing in API mode
 
@@ -849,8 +895,6 @@ def update_master_file(new_records, output_dir, master_mode='sheet'):
     import os
     
     # Universal formatting tokens
-    dark_blue = PatternFill("solid", start_color="1F4E78")
-    white_font = Font(name="Arial", bold=True, size=11, color="FFFFFF")
     ca = Alignment(horizontal="center", vertical="center", wrap_text=True)
     la = Alignment(horizontal="left",   vertical="center", wrap_text=True)
     t = Side(border_style="thin", color="000000")
@@ -931,18 +975,7 @@ def update_master_file(new_records, output_dir, master_mode='sheet'):
             dist = r.get('district', 'General').strip()
             if dist not in wb.sheetnames:
                 ws = wb.create_sheet(dist)
-                # Add headers
-                headers = ['अ.क्र.','दिनांक','पोलीस स्टेशन','एफ.आय.आर.नं.',
-                           'तक्रारदार', 'तक्रारदार मोबाईल क्र.', 'आरोपीचे नांव',
-                           'पोलिस ठाण्या पासून दिशा', 'ठिकाण / वाहन प्रकार', 'गोवंश संख्या',
-                           'गोशाळा','गाडी क्र. / वाहन','मुद्देमाल किंमत (रु.)',
-                           'तपास अधिकारी हुद्दा व क्र.', 'ठाणे प्रभारी अधिकारी', 'कलम', 'PDF संदर्भ']
-                for ci, h in enumerate(headers, 1):
-                    c = ws.cell(row=1, column=ci, value=h)
-                    c.font = white_font; c.fill = dark_blue
-                    c.alignment = Alignment(horizontal="center", vertical="center")
-                ws.row_dimensions[1].height = 40
-            
+                ensure_fir_headers(ws)
             ws = wb[dist]
             last_sr = 0
             if ws.max_row > 1:
@@ -972,30 +1005,15 @@ def update_master_file(new_records, output_dir, master_mode='sheet'):
         # Single file, ONE single sheet for all data
         master_path = os.path.join(output_dir, "FIR_Master_Consolidated.xlsx")
         sheet_name = "ALL FIR"
-        if not os.path.exists(master_path):
+        if os.path.exists(master_path):
+            wb = load_workbook(master_path)
+            ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.create_sheet(sheet_name)
+        else:
             wb = Workbook()
             ws = wb.active
             ws.title = sheet_name
-            # Add headers
-            headers = ['अ.क्र.','दिनांक','पोलीस स्टेशन','एफ.आय.आर.नं.',
-                      'तक्रारदार','आरोपीचे नांव','ठिकाण / वाहन प्रकार','गोवंश संख्या',
-                      'गोशाळा','गाडी क्र. / वाहन','मुद्देमाल किंमत (रु.)',
-                      'तपास अधिकारी','कलम', 'PDF संदर्भ']
-            dark_blue = PatternFill("solid", start_color="1F4E78")
-            white_font = Font(name="Arial", bold=True, size=11, color="FFFFFF")
-            for ci, h in enumerate(headers, 1):
-                c = ws.cell(row=1, column=ci, value=h)
-                c.font = white_font; c.fill = dark_blue
-                c.alignment = Alignment(horizontal="center", vertical="center")
-            ws.row_dimensions[1].height = 40
-            wb.save(master_path)
-        
-        wb = load_workbook(master_path)
-        if sheet_name not in wb.sheetnames:
-            ws = wb.create_sheet(sheet_name)
-        else:
-            ws = wb[sheet_name]
-            
+        ensure_fir_headers(ws)
+
         for r in new_records:
             last_sr = 0
             if ws.max_row > 1:
@@ -1031,7 +1049,7 @@ def update_master_file(new_records, output_dir, master_mode='sheet'):
                 continue
             
             wb = load_workbook(dist_path)
-            ws = wb.active
+            ws = wb["ALL FIR"]
             last_sr = 0
             if ws.max_row > 1:
                 try: last_sr = int(ws.cell(row=ws.max_row, column=1).value or 0)
@@ -1051,7 +1069,9 @@ def update_master_file(new_records, output_dir, master_mode='sheet'):
             if not exists:
                 append_to_sheet(ws, r, last_sr)
                 added_total += 1
-                wb.save(dist_path)
+            # A duplicate upload can still repair a stale summary from an older workbook.
+            refresh_summary(wb)
+            wb.save(dist_path)
                 
     return added_total
 

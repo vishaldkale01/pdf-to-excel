@@ -6,8 +6,6 @@ document.addEventListener('DOMContentLoaded', () => {
     const uploadBtn = document.getElementById('upload-btn');
     const resultsList = document.getElementById('results-list');
     const refreshBtn = document.getElementById('refresh-results');
-    const masterCard = document.getElementById('master-file-card');
-    const downloadMaster = document.getElementById('download-master');
 
     let selectedFiles = [];
 
@@ -37,7 +35,10 @@ document.addEventListener('DOMContentLoaded', () => {
         handleFiles(files);
     }
 
-    fileInput.addEventListener('change', (e) => handleFiles(e.target.files));
+    fileInput.addEventListener('change', () => {
+        handleFiles(fileInput.files);
+        fileInput.value = ''; // Allow the same PDF to be selected again in a different mode.
+    });
 
     function handleFiles(files) {
         const newFiles = Array.from(files).filter(f => 
@@ -133,7 +134,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const res = await fetch('/api/results');
             const data = await res.json();
 
-            const masterSection = document.getElementById('master-file-card').parentElement;
+            const masterSection = resultsList.parentElement;
             // Clear old master cards if any (we'll reconstruct them)
             const oldMasterCards = masterSection.querySelectorAll('.master-card');
             oldMasterCards.forEach(c => c.remove());
